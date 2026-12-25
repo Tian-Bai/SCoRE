@@ -20,6 +20,7 @@ if (!length(paths)) stop("No raw llm_wsr_seeds_* CSV files found in: ", input)
 raw <- bind_rows(lapply(paths, read.csv))
 scores <- c("loss", "cost_reward")
 methods <- c("score_dtm", "score_hete", "score_homo")
+baselines <- c("binarized_half", "binarized_quarter")
 metrics <- c("wsr", "fraction_selected", "avg_reward")
 metadata <- c("ntrain", "ncalib", "ntest", "n_available", "n_features", "reward", "reward_floor",
               "reward_definition", "loss_definition", "normalization", "shift", "training", "model",
@@ -33,10 +34,14 @@ raw <- raw[!raw$score %in% c("cost", "reward"), ]
 if (nrow(unique(raw[metadata])) != 1) stop("Different experiment configurations must be plotted separately.")
 numeric <- c("alpha", "alpha_normalized", "gamma", "gamma_normalized", "wsr_normalized", metrics)
 if (!all(vapply(raw[numeric], function(x) all(is.finite(x)), logical(1)))) stop("Nonfinite levels or metrics.")
+# Binarization baselines (if present) use the score l-hat and appear as extra methods.
+is_baseline <- raw$method %in% baselines
+if (any(raw$score[is_baseline] != "loss")) stop("Binarized baselines must use the l-hat score.")
+methods <- c(methods, intersect(baselines, unique(raw$method)))
 if (!setequal(raw$score, scores) || !setequal(raw$method, methods) ||
     !all(raw$normalization == "count") || !all(raw$shift == "exchangeable")) stop("Unexpected score/method/normalization.")
 if (anyDuplicated(raw[c("seed", "alpha", "score", "method")])) stop("Overlapping replications found.")
-if (any(table(raw$seed) != length(scores) * length(methods) * length(unique(raw$alpha)))) {
+if (any(table(raw$seed) != (length(scores) * 3 + sum(methods %in% baselines)) * length(unique(raw$alpha)))) {
   stop("Incomplete alpha/score/boosting comparisons; rerun applications/llm/wsr.py.")
 }
 if (length(unique(raw$seed)) < 2) stop("At least two replications are needed for error bands.")
@@ -57,9 +62,11 @@ summary <- long %>% group_by(alpha, score, method, metric) %>%
   summarise(se = sd(value)/sqrt(n()), value = mean(value), .groups = "drop") %>%
   mutate(score = factor(score, levels = scores), method = factor(method, levels = methods),
          metric = factor(metric, levels = metrics, labels = c("WSR", "Fraction selected", "Average reward")))
-palette <- c("#607466", "#DDAA00", "#E96056")
-method_labels <- c("Deterministic", "Heterogeneous", "Homogeneous")
+palette <- c("#607466", "#DDAA00", "#E96056", "#1c84c6", "#93AACA")[seq_along(methods)]
+method_labels <- c("Deterministic", "Heterogeneous", "Homogeneous",
+                   "Binarized: $u=\\alpha/2$", "Binarized: $u=\\alpha/4$")[seq_along(methods)]
 labels <- c("$\\hat{\\ell}$", "$(\\hat{\\ell}-\\alpha)/\\hat{r}$")
+legend_rows <- if (length(methods) > 3) 2 else 1
 reference <- summary %>% filter(metric == "WSR") %>% distinct(alpha, metric)
 comparison <- ggplot(summary, aes(alpha, value, group = interaction(method, score))) +
   theme_bw(base_size = 16) +
@@ -74,8 +81,8 @@ comparison <- ggplot(summary, aes(alpha, value, group = interaction(method, scor
   scale_fill_manual(values = palette, guide = "none") +
   scale_linetype_manual(values = c("solid", "dashed"), labels = labels, name = NULL, drop = FALSE) +
   scale_shape_manual(values = c(16, 18), labels = labels, name = NULL, drop = FALSE) +
-  guides(colour = guide_legend(nrow = 1, order = 1),
-         linetype = guide_legend(nrow = 1, order = 2), shape = guide_legend(nrow = 1, order = 2)) +
+  guides(colour = guide_legend(nrow = legend_rows, byrow = TRUE, order = 1),
+         linetype = guide_legend(nrow = legend_rows, order = 2), shape = guide_legend(nrow = legend_rows, order = 2)) +
   labs(x = "Target level $\\alpha$", y = "Count-normalized") +
   theme(legend.position = "top", legend.box = "horizontal", legend.text = element_text(size = 17),
         legend.key.width = grid::unit(1.8, "lines"), strip.text = element_text(size = 17),

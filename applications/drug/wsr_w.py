@@ -98,7 +98,7 @@ def draw_indices(true_weights, seed, ncalib=None, ntest=None):
 
 def run_replication(data, true_weights, fitted_weights, seed,
                     count_alphas=wsr.COUNT_ALPHAS, cost_alphas=wsr.COST_ALPHAS,
-                    scores=wsr.SCORES, methods=("score_homo",)):
+                    scores=wsr.SCORES, methods=("score_homo",), baselines=()):
     fitted_weights = np.asarray(fitted_weights, dtype=float)
     if (fitted_weights.shape != data["sa"].shape or
             not np.isfinite(fitted_weights).all() or (fitted_weights <= 0).any()):
@@ -107,7 +107,7 @@ def run_replication(data, true_weights, fitted_weights, seed,
         raise ValueError("True and fitted weights must have the same length.")
     calib, test = draw_indices(true_weights, seed)
     return wsr.evaluate_split(data, calib, test, seed, count_alphas, cost_alphas, scores, methods,
-                              weights=(fitted_weights[calib], fitted_weights[test]))
+                              weights=(fitted_weights[calib], fitted_weights[test]), baselines=baselines)
 
 
 def parse_args(argv=None):
@@ -139,7 +139,8 @@ def main(argv=None):
     rows = []
     for seed in tqdm(range(args.seed_start, args.seed_start + args.nrep), desc=f"Shifted drug WSR: {args.data}"):
         rows.extend(run_replication(data, true_weights, fitted_weights, seed,
-                                     args.count_alphas, args.cost_alphas, args.scores, args.methods))
+                                     args.count_alphas, args.cost_alphas, args.scores, args.methods,
+                                     args.baselines))
     results = pd.DataFrame(rows)
     metadata = dict(dataset=args.data, model=args.model, reward=args.reward, activity_offset=offset,
                     reward_floor=wsr.REWARD_FLOOR, shift="sigmoid_abs_mw_minus_400_over_400",
@@ -147,6 +148,7 @@ def main(argv=None):
                     weight_seed=args.weight_seed, weight_trees=args.weight_trees,
                     probability_clip=PROBABILITY_CLIP, loss="SA_times_false_lead",
                     cost_definition="observed_SA", support="finite_SA", prediction_seed=args.prediction_seed,
+                    sa_bound=wsr.SA_BOUND,
                     predictions_sha256=hashlib.sha256(args.predictions.read_bytes()).hexdigest())
     for name, value in metadata.items():
         results[name] = value

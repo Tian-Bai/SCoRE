@@ -28,7 +28,7 @@ from sklearn.ensemble import RandomForestRegressor
 from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from SCoRE import SCoRE_WSR, eBH
+from SCoRE import CS, SCoRE_WSR, eBH
 
 
 HERE = Path(__file__).resolve().parent
@@ -42,6 +42,9 @@ FEATURE_COLUMNS = (
     "generations|degree|jaccard",
 )
 SCORES = ("loss", "cost_reward")
+# Binarization baselines (as in simulation/wsr.py): conformal selection on
+# 1{L>u} at level (alpha-u)/(1-u), with the score l-hat; L is in [0,1].
+BASELINES = {"binarized_half": 2, "binarized_quarter": 4}
 METHODS = ("score_dtm", "score_hete", "score_homo")
 REWARD_FLOOR = 1e-8
 LABEL_COUNT = 14
@@ -100,13 +103,15 @@ def score_functions(loss_prediction, reward_prediction, alpha_normalized):
     return dict(loss=loss_prediction, cost_reward=excess / reward)
 
 
-def compare_scores(Lc, lc, lt, rc, rt, alpha_normalized, seed, clip=DEFAULT_CLIP):
+def compare_scores(Lc, lc, lt, rc, rt, alpha_normalized, seed, clip=DEFAULT_CLIP, baselines=()):
     """No realized test outcomes enter selection. Cost is identically one."""
     if alpha_normalized == 0:
         # At zero risk budget, the common support permits positive loss for
         # every test unit. Use the empty selection without dividing by alpha.
-        return {(score, method): np.empty(0, dtype=int)
-                for score in SCORES for method in METHODS}
+        empty = {(score, method): np.empty(0, dtype=int)
+                 for score in SCORES for method in METHODS}
+        empty.update({("loss", name): np.empty(0, dtype=int) for name in baselines})
+        return empty
     sc = score_functions(lc, rc, alpha_normalized)
     st = score_functions(lt, rt, alpha_normalized)
     values = positive_loss_support(clip)
@@ -127,10 +132,14 @@ def compare_scores(Lc, lc, lt, rc, rt, alpha_normalized, seed, clip=DEFAULT_CLIP
             with np.errstate(divide="ignore"):
                 boosted = np.divide(evalues, uniforms[method], out=np.zeros_like(evalues), where=evalues > 0)
             selections[score, method] = eBH(boosted, alpha_normalized)
+    for name in baselines:
+        u = alpha_normalized / BASELINES[name]
+        level = (alpha_normalized - u) / (1 - u)
+        selections["loss", name] = CS(((Lc > u).astype(int), sc["loss"]), (None, st["loss"]), alpha=level)
     return selections
 
 
-def run_replication(pool, seed, alphas, ncalib=100, ntest=200, clip=DEFAULT_CLIP):
+def run_replication(pool, seed, alphas, ncalib=100, ntest=200, clip=DEFAULT_CLIP, baselines=()):
     if min(ncalib, ntest) <= 0 or ncalib + ntest > len(pool["loss"]):
         raise ValueError("Calibration/test sizes must be positive and fit in the held-out pool.")
     order = np.random.default_rng(np.random.SeedSequence([seed, 80])).permutation(len(pool["loss"]))
@@ -140,7 +149,7 @@ def run_replication(pool, seed, alphas, ncalib=100, ntest=200, clip=DEFAULT_CLIP
         level = float(alpha)
         selections = compare_scores(pool["loss"][calib], pool["loss_prediction"][calib],
                                      pool["loss_prediction"][test], pool["reward_prediction"][calib],
-                                     pool["reward_prediction"][test], level, seed, clip)
+                                     pool["reward_prediction"][test], level, seed, clip, baselines)
         for (score, method), selected in selections.items():
             normalized_risk = float(pool["loss"][test][selected].mean()) if len(selected) else 0.0
             rows.append(dict(seed=seed, alpha=float(alpha), gamma=float(alpha),
@@ -166,6 +175,8 @@ def parse_args(argv=None):
     parser.add_argument("--reward", choices=("confidence", "constant"), default="confidence")
     parser.add_argument("--alphas", nargs="+", type=float,
                         help="Targets on the normalized loss scale [0,1]; default 0,0.1,...,1")
+    parser.add_argument("--baselines", nargs="*", choices=tuple(BASELINES), default=[],
+                        help="Binarization baselines to add (default: none)")
     parser.add_argument("--output", type=Path, help="Default: results_wsr/<reward>")
     args = parser.parse_args(argv)
     if any(getattr(args, key) <= 0 for key in ("ntrain", "ncalib", "ntest", "nrep", "trees")):
@@ -193,7 +204,7 @@ def main(argv=None):
     pool = fit_fixed_training(data, args.ntrain, args.trees, args.model_seed)
     rows = []
     for seed in tqdm(range(args.seed_start, args.seed_start + args.nrep), desc="LLM WSR"):
-        rows.extend(run_replication(pool, seed, args.alphas, args.ncalib, args.ntest, args.clip))
+        rows.extend(run_replication(pool, seed, args.alphas, args.ncalib, args.ntest, args.clip, args.baselines))
     results = pd.DataFrame(rows)
     metadata = dict(ntrain=args.ntrain, ncalib=args.ncalib, ntest=args.ntest,
                     n_available=len(data["loss"]), n_features=len(FEATURE_COLUMNS),

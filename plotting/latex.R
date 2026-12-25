@@ -42,7 +42,9 @@ save_latex_plot <- function(plots, output, project_root, width, height,
   # Build grobs on the actual TikZ device so legend widths use TeX metrics.
   # ggarrange/cowplot otherwise measure raw TeX strings on a temporary PDF device.
   with_legend <- ggplot2::ggplotGrob(plots[[1]])
-  legend <- with_legend$grobs[[which(with_legend$layout$name == "guide-box-top")]]
+  legend_index <- which(with_legend$layout$name == "guide-box-top")
+  if (!length(legend_index)) legend_index <- which(with_legend$layout$name == "guide-box")  # ggplot2 < 3.5
+  legend <- with_legend$grobs[[legend_index[1]]]
   rows <- lapply(plots, function(plot) ggplot2::ggplotGrob(plot + ggplot2::theme(legend.position = "none")))
   widths <- Reduce(grid::unit.pmax, lapply(rows, function(row) row$widths))
   rows <- lapply(rows, function(row) { row$widths <- widths; row })
