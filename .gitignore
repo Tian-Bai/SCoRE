@@ -4,6 +4,8 @@
 /applications/drug/model
 /applications/drug/result
 /applications/drug/fpscores.pkl.gz
+/simulation_w
+/applications/icu
 *.zip
 .pkl
 .tab
@@ -11,7 +13,6 @@
 *.pdf
 *.tex
 /tex
-/tests
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
