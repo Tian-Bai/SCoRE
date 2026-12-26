@@ -18,17 +18,20 @@ Only raw replication CSVs are written; the R plotter exports PDF and TeX.
 """
 
 import argparse
-import hashlib
 from pathlib import Path
 import sys
 
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestRegressor
-from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from SCoRE import CS, SCoRE_WSR, eBH
+from SCoRE import CS, SCoRE_WSR
+from common.runner import (
+    file_sha256, raw_frame, require_positive, require_unique, run_tasks, save_csv,
+    seed_label, seed_range,
+)
+from common.selection import REWARD_FLOOR, boosted_selection, score_functions as all_score_functions
 
 
 HERE = Path(__file__).resolve().parent
@@ -46,7 +49,6 @@ SCORES = ("loss", "cost_reward")
 # 1{L>u} at level (alpha-u)/(1-u), with the score l-hat; L is in [0,1].
 BASELINES = {"binarized_half": 2, "binarized_quarter": 4}
 METHODS = ("score_dtm", "score_hete", "score_homo")
-REWARD_FLOOR = 1e-8
 LABEL_COUNT = 14
 DEFAULT_CLIP = 5.0
 
@@ -98,9 +100,9 @@ def fit_fixed_training(data, ntrain=200, trees=100, model_seed=0):
 
 
 def score_functions(loss_prediction, reward_prediction, alpha_normalized):
-    reward = np.maximum(reward_prediction, REWARD_FLOOR)
-    excess = loss_prediction - alpha_normalized
-    return dict(loss=loss_prediction, cost_reward=excess / reward)
+    """The two scores compared here, with unit costs."""
+    scores = all_score_functions(loss_prediction, 1.0, reward_prediction, alpha_normalized)
+    return {name: scores[name] for name in SCORES}
 
 
 def compare_scores(Lc, lc, lt, rc, rt, alpha_normalized, seed, clip=DEFAULT_CLIP, baselines=()):
@@ -129,9 +131,7 @@ def compare_scores(Lc, lc, lt, rc, rt, alpha_normalized, seed, clip=DEFAULT_CLIP
                                      alpha_normalized, finite_t=support, return_evals=True)
         selections[score, "score_dtm"] = selected
         for method in METHODS[1:]:
-            with np.errstate(divide="ignore"):
-                boosted = np.divide(evalues, uniforms[method], out=np.zeros_like(evalues), where=evalues > 0)
-            selections[score, method] = eBH(boosted, alpha_normalized)
+            selections[score, method] = boosted_selection(evalues, uniforms[method], alpha_normalized)
     for name in baselines:
         u = alpha_normalized / BASELINES[name]
         level = (alpha_normalized - u) / (1 - u)
@@ -179,8 +179,7 @@ def parse_args(argv=None):
                         help="Binarization baselines to add (default: none)")
     parser.add_argument("--output", type=Path, help="Default: results_wsr/<reward>")
     args = parser.parse_args(argv)
-    if any(getattr(args, key) <= 0 for key in ("ntrain", "ncalib", "ntest", "nrep", "trees")):
-        parser.error("Sample sizes, nrep, and trees must be positive.")
+    require_positive(parser, args, ("ntrain", "ncalib", "ntest", "nrep", "trees"))
     if min(args.seed_start, args.model_seed) < 0:
         parser.error("Seeds must be nonnegative.")
     if not np.isfinite(args.clip) or args.clip <= 0:
@@ -189,8 +188,7 @@ def parse_args(argv=None):
         args.alphas = (np.arange(11) / 10).tolist()
     if any(not np.isfinite(a) or not 0 <= a <= 1 for a in args.alphas):
         parser.error("Target levels must lie in [0, 1].")
-    if len(set(args.alphas)) != len(args.alphas):
-        parser.error("Target levels must not contain duplicates.")
+    require_unique(parser, args, ("alphas",))
     if args.output is None:
         args.output = HERE/"results_wsr"/args.reward
     return args
@@ -202,10 +200,10 @@ def main(argv=None):
     if args.ntrain + args.ncalib + args.ntest > len(data["loss"]):
         raise ValueError("Requested train/calibration/test sizes exceed the available observations.")
     pool = fit_fixed_training(data, args.ntrain, args.trees, args.model_seed)
-    rows = []
-    for seed in tqdm(range(args.seed_start, args.seed_start + args.nrep), desc="LLM WSR"):
-        rows.extend(run_replication(pool, seed, args.alphas, args.ncalib, args.ntest, args.clip, args.baselines))
-    results = pd.DataFrame(rows)
+    rows = run_tasks(run_replication,
+                     [dict(pool=pool, seed=seed, alphas=args.alphas, ncalib=args.ncalib,
+                           ntest=args.ntest, clip=args.clip, baselines=args.baselines)
+                      for seed in seed_range(args)], desc="LLM WSR")
     metadata = dict(ntrain=args.ntrain, ncalib=args.ncalib, ntest=args.ntest,
                     n_available=len(data["loss"]), n_features=len(FEATURE_COLUMNS),
                     reward=args.reward, reward_floor=REWARD_FLOOR,
@@ -215,13 +213,10 @@ def main(argv=None):
                     loss_support="finite", label_count=LABEL_COUNT, raw_loss_step=0.5,
                     shift="exchangeable", training="fixed_prefix", model="rf",
                     model_seed=args.model_seed, trees=args.trees, report_scale="normalized_clipped",
-                    input_sha256=hashlib.sha256(args.data.read_bytes()).hexdigest())
-    for key, value in metadata.items():
-        results[key] = value
-    args.output.mkdir(parents=True, exist_ok=True)
-    path = args.output/f"llm_wsr_seeds_{args.seed_start}_{args.seed_start + args.nrep - 1}.csv"
-    results.to_csv(path, index=False)
-    print(f"Saved {len(results)} raw replication rows to {path.resolve()}")
+                    input_sha256=file_sha256(args.data))
+    path = args.output/f"llm_wsr_{seed_label(args)}.csv"
+    save_csv(raw_frame(rows, metadata), path)
+    print(f"Saved {len(rows)} raw replication rows to {path.resolve()}")
 
 
 if __name__ == "__main__":

@@ -57,6 +57,3 @@ exclude = ["applications*", "simulation*", "simulation_w*"]
 [project.urls]
 Repository = "https://github.com/Tian-Bai/SCoRE"
 Paper = "https://arxiv.org/abs/2603.24704"
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]

@@ -17,24 +17,25 @@ Only raw replication CSVs are saved; the plotter writes PDF and LaTeX.
 """
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
-from contextlib import nullcontext
 from pathlib import Path
 import sys
 
 import numpy as np
-import pandas as pd
 from sklearn.ensemble import (HistGradientBoostingRegressor, RandomForestClassifier,
                               RandomForestRegressor)
-from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from SCoRE import SCoRE_WSR, SCoRE_WSR_w, eBH, gen_data_1, gen_data_Jin2023, loss_1, loss_Jin2023
+from SCoRE import SCoRE_WSR, SCoRE_WSR_w, gen_data_1, gen_data_Jin2023, loss_1, loss_Jin2023
 
-if __package__:
-    from .wsr import COST_DESIGNS, SETTINGS as WSR_SETTINGS, prediction_features, unit_costs
-else:
-    from wsr import COST_DESIGNS, SETTINGS as WSR_SETTINGS, prediction_features, unit_costs
+from common.runner import (
+    raw_frame, require_positive, require_unique, require_unit_interval, run_tasks,
+    save_csv, seed_label, seed_range,
+)
+from common.selection import boosted_selection
+from simulation.cli import check_design
+from simulation.data import (
+    SETTINGS as WSR_SETTINGS, cost_metadata, prediction_features, source_design, unit_costs,
+)
 
 
 METHODS = ("oracle", "balanced", "estimated", "unweighted")
@@ -211,7 +212,7 @@ def make_data(setting, shift, seed, ntrain=5000, ncalib=1000, ntest=100, nshift=
     the calibration data and the fitted score are shared across shifts.
     """
     source_setting, cost_mode = SETTINGS[setting]
-    case, dgp = (source_setting - 1) // 2 + 1, (source_setting - 1) % 2 + 1
+    case, dgp = source_design(source_setting)
     if case != 3:
         raise ValueError("The exact conditional loss is only implemented for the sigmoid design.")
     generator = {1: gen_data_1, 3: gen_data_Jin2023}[case]
@@ -272,9 +273,7 @@ def compare_methods(data, alpha, seed, setting, methods=METHODS):
         else:
             _, evalues = SCoRE_WSR_w((Lc, Sc, cc), (None, St, ct), *weights, alpha, alpha,
                                      Lbar_t=ct, return_evals=True)
-        with np.errstate(divide="ignore"):
-            boosted = np.divide(evalues, uniform, out=np.zeros_like(evalues), where=evalues > 0)
-        selections[method] = eBH(boosted, alpha, costs=ct)
+        selections[method] = boosted_selection(evalues, uniform, alpha, costs=ct)
     return selections
 
 
@@ -291,11 +290,6 @@ def run_replication(setting, shift, seed, alphas, methods=METHODS, **data_option
                              fraction_selected=nsel / len(Lt),
                              nonempty=int(nsel > 0), violation=int(wsr > alpha)))
     return rows
-
-
-def _worker(task):
-    setting, shift, seed, alphas, methods, options = task
-    return run_replication(setting, shift, seed, alphas, methods, **options)
 
 
 def parse_args(argv=None):
@@ -320,17 +314,12 @@ def parse_args(argv=None):
     parser.add_argument("--output", type=Path,
                         default=Path(__file__).resolve().parent / "results_wsr_shift")
     args = parser.parse_args(argv)
-    if any(getattr(args, k) <= 0 for k in ("nrep", "ntrain", "ncalib", "ntest", "nshift", "trees", "jobs")):
-        parser.error("Sample sizes, nrep, trees, and jobs must be positive.")
-    if args.seed_start < 0 or args.dim < 10:
-        parser.error("seed-start must be nonnegative and dim must be at least 10.")
-    if not np.isfinite(args.sigma) or args.sigma < 0 or not np.isfinite(args.tau) or args.tau <= 0:
-        parser.error("sigma must be finite and nonnegative; tau must be finite and positive.")
-    if any(not 0 < a < 1 for a in args.alphas):
-        parser.error("alphas must lie strictly between 0 and 1.")
-    for name in ("settings", "shifts", "alphas", "methods"):
-        if len(set(getattr(args, name))) != len(getattr(args, name)):
-            parser.error(f"{name} must not contain duplicates.")
+    require_positive(parser, args, ("nrep", "ntrain", "ncalib", "ntest", "nshift", "trees", "jobs"))
+    if args.dim < 10:
+        parser.error("dim must be at least 10.")
+    check_design(parser, args, [SETTINGS[setting][0] for setting in args.settings])
+    require_unit_interval(parser, "alphas", args.alphas)
+    require_unique(parser, args, ("settings", "shifts", "alphas", "methods"))
     return args
 
 
@@ -339,31 +328,25 @@ def main(argv=None):
     options = dict(ntrain=args.ntrain, ncalib=args.ncalib, ntest=args.ntest,
                    nshift=args.nshift, sigma=args.sigma, dim=args.dim,
                    tau=args.tau, trees=args.trees)
-    seeds = range(args.seed_start, args.seed_start + args.nrep)
-    args.output.mkdir(parents=True, exist_ok=True)
     for setting in args.settings:
         source_setting, cost_mode = SETTINGS[setting]
+        case, dgp = source_design(source_setting)
         for shift in args.shifts:
-            tasks = [(setting, shift, seed, args.alphas, tuple(args.methods), options) for seed in seeds]
-            label = f"WSR under covariate shift: setting {setting}, {shift}"
-            pool = ProcessPoolExecutor(args.jobs) if args.jobs > 1 else None
-            with (pool if pool is not None else nullcontext()):
-                mapper = pool.map(_worker, tasks) if pool is not None else map(_worker, tasks)
-                rows = [row for chunk in tqdm(mapper, total=len(tasks), desc=label) for row in chunk]
-            frame = pd.DataFrame(rows)
-            metadata = dict(source_setting=source_setting,
-                            case=(source_setting - 1) // 2 + 1, dgp=(source_setting - 1) % 2 + 1,
-                            cost_mode=cost_mode, cost_design=COST_DESIGNS[cost_mode],
+            rows = run_tasks(run_replication,
+                             [dict(options, setting=setting, shift=shift, seed=seed,
+                                   alphas=args.alphas, methods=tuple(args.methods))
+                              for seed in seed_range(args)],
+                             desc=f"WSR under covariate shift: setting {setting}, {shift}", jobs=args.jobs)
+            metadata = dict(source_setting=source_setting, case=case, dgp=dgp,
+                            **cost_metadata(cost_mode),
                             sigma=args.sigma, dim=args.dim, tau=args.tau, ntrain=args.ntrain,
                             ncalib=args.ncalib, ntest=args.ntest, nshift=args.nshift,
                             trees=args.trees, target="WSR", loss_support="interval",
                             weight_model="rf_classifier_density_ratio",
                             sampling="rejection_from_source")
-            for key, value in metadata.items():
-                frame[key] = value
-            path = args.output / f"shift_{shift}_setting_{setting}_seeds_{seeds[0]}_{seeds[-1]}.csv"
-            frame.to_csv(path, index=False)
-            print(f"Saved {len(frame)} raw replication rows to {path.resolve()}")
+            path = args.output / f"shift_{shift}_setting_{setting}_{seed_label(args)}.csv"
+            save_csv(raw_frame(rows, metadata), path)
+            print(f"Saved {len(rows)} raw replication rows to {path.resolve()}")
 
 
 if __name__ == "__main__":

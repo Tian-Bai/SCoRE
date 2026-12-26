@@ -13,16 +13,18 @@ Raw replication CSVs only; no summary CSVs.
 """
 
 import argparse
-import hashlib
 from pathlib import Path
 import sys
 
 import numpy as np
 import pandas as pd
-from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from SCoRE import SCoRE_WSR, SCoRE_WSR_w, eBH
+from SCoRE import SCoRE_WSR, SCoRE_WSR_w
+from common.runner import (
+    file_sha256, raw_frame, require_unique, run_tasks, save_csv, seed_label, seed_range,
+)
+from common.selection import REWARD_FLOOR, boosted_selection, score_functions
 
 
 HERE = Path(__file__).resolve().parent
@@ -34,7 +36,6 @@ BASELINES = {"binarized_half": 2, "binarized_quarter": 4}
 # count-normalized baseline: L <= u + (SA_BOUND - u) * 1{L > u}.
 SA_BOUND = 10.0
 SCORES = ("loss", "cost", "reward", "cost_reward")
-REWARD_FLOOR = 1e-8
 COUNT_ALPHAS = np.arange(1, 7) / 4
 COST_ALPHAS = np.arange(1, 11) / 20
 
@@ -88,13 +89,6 @@ def prepare_data(frame, reward="diversity"):
                 reward=observed_reward, reward_prediction=predicted_reward), offset
 
 
-def score_functions(loss_prediction, denominator_cost, reward_prediction, alpha):
-    reward = np.maximum(reward_prediction, REWARD_FLOOR)
-    excess = loss_prediction - alpha * denominator_cost
-    return dict(loss=loss_prediction, cost=excess,
-                reward=loss_prediction / reward, cost_reward=excess / reward)
-
-
 def select_methods(Lc, Sc, St, cc, ct, sa_test, alpha, uniforms, methods=METHODS,
                    weights=None):
     """Selection sees test scores, observed costs and support, never test labels."""
@@ -109,10 +103,7 @@ def select_methods(Lc, Sc, St, cc, ct, sa_test, alpha, uniforms, methods=METHODS
         if method == "score_dtm":
             selections[method] = selected
         else:
-            with np.errstate(divide="ignore"):
-                boosted = np.divide(evalues, uniforms[method],
-                                    out=np.zeros_like(evalues), where=evalues > 0)
-            selections[method] = eBH(boosted, alpha, costs=ct)
+            selections[method] = boosted_selection(evalues, uniforms[method], alpha, costs=ct)
     return selections
 
 
@@ -230,10 +221,7 @@ def parse_args(argv=None, parser=None, output_root="results_wsr"):
             parser.error("Target levels must be finite and positive.")
     if any(a > 1 for a in args.cost_alphas):
         parser.error("Cost-normalized target levels must be at most 1.")
-    for name in ("count_alphas", "cost_alphas", "scores", "methods", "baselines"):
-        values = getattr(args, name)
-        if len(set(values)) != len(values):
-            parser.error(f"{name.replace('_', '-')} must not contain duplicates.")
+    require_unique(parser, args, ("count_alphas", "cost_alphas", "scores", "methods", "baselines"))
     args.model = args.model.removeprefix("DGL_")
     if args.model == "rdkit_2d_normalized":
         args.model = "rdkit_2d"
@@ -247,22 +235,19 @@ def parse_args(argv=None, parser=None, output_root="results_wsr"):
 def main(argv=None):
     args = parse_args(argv)
     data, offset = prepare_data(pd.read_csv(args.predictions), args.reward)
-    rows = []
-    for seed in tqdm(range(args.seed_start, args.seed_start + args.nrep), desc=f"Drug WSR: {args.data}"):
-        rows.extend(run_replication(data, seed, args.count_alphas, args.cost_alphas, args.scores, args.methods,
-                                    args.baselines))
-    frame = pd.DataFrame(rows)
+    rows = run_tasks(run_replication,
+                     [dict(data=data, seed=seed, count_alphas=args.count_alphas,
+                           cost_alphas=args.cost_alphas, scores=args.scores, methods=args.methods,
+                           baselines=args.baselines) for seed in seed_range(args)],
+                     desc=f"Drug WSR: {args.data}")
     metadata = dict(dataset=args.data, model=args.model, reward=args.reward, activity_offset=offset,
                     reward_floor=REWARD_FLOOR, shift="exchangeable", loss="SA_times_false_lead",
                     cost_definition="observed_SA", support="finite_SA", prediction_seed=args.prediction_seed,
                     sa_bound=SA_BOUND,
-                    predictions_sha256=hashlib.sha256(args.predictions.read_bytes()).hexdigest())
-    for name, value in metadata.items():
-        frame[name] = value
-    args.output.mkdir(parents=True, exist_ok=True)
-    path = args.output / f"drug_wsr_seeds_{args.seed_start}_{args.seed_start + args.nrep - 1}.csv"
-    frame.to_csv(path, index=False)
-    print(f"Saved {len(frame)} raw replication rows to {path.resolve()}")
+                    predictions_sha256=file_sha256(args.predictions))
+    path = args.output / f"drug_wsr_{seed_label(args)}.csv"
+    save_csv(raw_frame(rows, metadata), path)
+    print(f"Saved {len(rows)} raw replication rows to {path.resolve()}")
 
 
 if __name__ == "__main__":

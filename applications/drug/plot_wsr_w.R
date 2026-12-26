@@ -1,9 +1,9 @@
 # Same two-row WSR figure for the molecular-weight covariate-shift experiment.
-# Usage: Rscript applications/drug/plot_wdr_w.R [input_directory] [output_file]
+# Usage: Rscript applications/drug/plot_wsr_w.R [input_directory] [output_file]
 # Default: results_wdr_w/caco2_wang/diversity/estimated/drug_wdr_w_comparison.pdf
 
 if (any(commandArgs(trailingOnly = TRUE) %in% c("-h", "--help"))) {
-  cat("Usage: Rscript applications/drug/plot_wdr_w.R [input_directory] [output_file]\n")
+  cat("Usage: Rscript applications/drug/plot_wsr_w.R [input_directory] [output_file]\n")
   quit(status = 0)
 }
 wrapper_path <- sub("^--file=", "", grep("^--file=", commandArgs(), value = TRUE)[1])

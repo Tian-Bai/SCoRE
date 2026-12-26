@@ -7,17 +7,18 @@ Only raw replication CSVs are saved; plot with plot_wsr_concentration.R.
 """
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
-from contextlib import nullcontext
 from pathlib import Path
 import sys
 
 import numpy as np
-import pandas as pd
-from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from simulation.wsr import SETTINGS, COST_DESIGNS, CLIP_LOOKUP, make_data
+from common.runner import (
+    raw_frame, require_positive, require_unique, require_unit_interval, run_tasks,
+    save_csv, seed_label, seed_range,
+)
+from simulation.cli import DATA_OPTIONS, check_design
+from simulation.data import SETTINGS, clip_value, cost_metadata, make_data, source_design
 from simulation.wsr import compare_methods as compare_wsr_methods
 
 
@@ -167,11 +168,6 @@ def run_replication(setting, seed, alphas, delta=.05, grid_size=100,
     return rows
 
 
-def _run_task(task):
-    setting, seed, alphas, baseline_options, options = task
-    return run_replication(setting, seed, alphas, **baseline_options, **options)
-
-
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--settings", nargs="+", type=int, choices=SETTINGS, default=list(SETTINGS))
@@ -194,59 +190,42 @@ def parse_args(argv=None):
                         help="Expected mode: expectation bound = (1-margin)*alpha")
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parent/"results_wsr_concentration")
     args = parser.parse_args(argv)
-    if any(getattr(args, k) <= 0 for k in ("nrep", "ntrain", "ncalib", "ntest", "trees", "jobs", "rad_draws")) or args.grid_size < 2:
-        parser.error("Sample sizes, workers, trees, and draws must be positive; grid-size >= 2.")
-    if args.seed_start < 0 or args.dim < 4 or (4 in args.settings and args.dim < 10):
-        parser.error("Require seed-start >= 0, dim >= 4 (>= 10 for independent costs).")
-    if not np.isfinite(args.sigma) or args.sigma < 0 or not np.isfinite(args.tau) or args.tau <= 0:
-        parser.error("Require finite sigma >= 0 and finite tau > 0.")
-    if not 0 < args.delta < 1 or any(not 0 < a < 1 for a in args.alphas):
-        parser.error("delta and alphas must lie strictly between 0 and 1.")
+    require_positive(parser, args, ("nrep", "ntrain", "ncalib", "ntest", "trees", "jobs", "rad_draws"))
+    if args.grid_size < 2:
+        parser.error("grid-size must be at least 2.")
+    require_unit_interval(parser, "delta", [args.delta])
+    require_unit_interval(parser, "alphas", args.alphas)
     try:
         expectation_levels(args.alphas[0], args.delta_fraction, args.expectation_margin)
     except ValueError as error:
         parser.error(str(error))
-    if len(set(args.settings)) != len(args.settings) or len(set(args.alphas)) != len(args.alphas):
-        parser.error("Duplicate settings or alphas.")
-    if args.clip is not None and (not np.isfinite(args.clip) or args.clip <= 0):
-        parser.error("clip must be finite and positive.")
-    if 2 in args.settings and args.clip is None and (2, args.sigma) not in CLIP_LOOKUP:
-        parser.error("Specify --clip for squared-error settings at this sigma.")
+    require_unique(parser, args, ("settings", "alphas"))
+    check_design(parser, args, [SETTINGS[setting][0] for setting in args.settings])
     return args
 
 
 def main(argv=None):
     args = parse_args(argv)
-    args.output.mkdir(parents=True, exist_ok=True)
-    options = {key: getattr(args, key) for key in
-               ("ntrain", "ncalib", "ntest", "sigma", "dim", "tau", "trees", "clip", "cost_features")}
+    options = {key: getattr(args, key) for key in DATA_OPTIONS}
     baseline_options = {key: getattr(args, key) for key in
                         ("delta", "grid_size", "rad_draws", "calibration", "delta_fraction", "expectation_margin")}
-    context = ProcessPoolExecutor(max_workers=args.jobs) if args.jobs > 1 else nullcontext(None)
-    with context as executor:
-        for setting in args.settings:
-            source, cost_mode = SETTINGS[setting]
-            tasks = [(setting, seed, args.alphas, baseline_options, options)
-                     for seed in range(args.seed_start, args.seed_start+args.nrep)]
-            results = executor.map(_run_task, tasks) if executor else map(_run_task, tasks)
-            rows = []
-            for result in tqdm(results, total=args.nrep, desc=f"Concentration setting {setting}"):
-                rows.extend(result)
-            frame = pd.DataFrame(rows)
-            case, dgp = (source-1)//2+1, (source-1)%2+1
-            metadata = dict(options, setting=setting, source_setting=source, case=case, dgp=dgp,
-                            target="WSR", cost_mode=cost_mode, cost_design=COST_DESIGNS[cost_mode],
-                            score="loss", pac_delta=args.delta, grid_size=args.grid_size,
-                            calibration=args.calibration, delta_fraction=args.delta_fraction,
-                            expectation_margin=args.expectation_margin, risk_bound=1., cost_lower_bound=1.,
-                            certificate="conditional_loss" if args.calibration == "expected" else "population_cost_ratio",
-                            rad_draws=args.rad_draws, rad_correction="mcdiarmid_split_v1",
-                            cost_bound=1. if cost_mode == "unit" else 4.)
-            metadata["clip"] = (args.clip if args.clip is not None else CLIP_LOOKUP[(dgp, args.sigma)]) if case == 2 else np.nan
-            for key, value in metadata.items():
-                frame[key] = value
-            stem = f"setting_{setting}_seeds_{args.seed_start}_{args.seed_start+args.nrep-1}"
-            frame.to_csv(args.output/f"{stem}.csv", index=False)
+    for setting in args.settings:
+        source, cost_mode = SETTINGS[setting]
+        case, dgp = source_design(source)
+        rows = run_tasks(run_replication,
+                         [dict(options, **baseline_options, setting=setting, seed=seed, alphas=args.alphas)
+                          for seed in seed_range(args)],
+                         desc=f"Concentration setting {setting}", jobs=args.jobs)
+        metadata = dict(options, clip=clip_value(source, args.sigma, args.clip),
+                        setting=setting, source_setting=source, case=case, dgp=dgp,
+                        target="WSR", **cost_metadata(cost_mode),
+                        score="loss", pac_delta=args.delta, grid_size=args.grid_size,
+                        calibration=args.calibration, delta_fraction=args.delta_fraction,
+                        expectation_margin=args.expectation_margin, risk_bound=1., cost_lower_bound=1.,
+                        certificate="conditional_loss" if args.calibration == "expected" else "population_cost_ratio",
+                        rad_draws=args.rad_draws, rad_correction="mcdiarmid_split_v1",
+                        cost_bound=1. if cost_mode == "unit" else 4.)
+        save_csv(raw_frame(rows, metadata), args.output / f"setting_{setting}_{seed_label(args)}.csv")
     print(f"Saved raw concentration comparison to {args.output.resolve()}")
 
 

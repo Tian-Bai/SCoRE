@@ -15,16 +15,16 @@ from pathlib import Path
 import sys
 
 import numpy as np
-import pandas as pd
-from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from SCoRE import SCoRE_WSR, eBH
-
-if __package__:
-    from .wsr import CLIP_LOOKUP, SETTINGS as BASE_SETTINGS, make_data
-else:
-    from wsr import CLIP_LOOKUP, SETTINGS as BASE_SETTINGS, make_data
+from SCoRE import SCoRE_WSR
+from common.runner import (
+    raw_frame, require_positive, require_unique, require_unit_interval, run_tasks,
+    save_csv, seed_label, seed_range,
+)
+from common.selection import boosted_selection
+from simulation.cli import check_design
+from simulation.data import SETTINGS as BASE_SETTINGS, clip_value, make_data, source_design
 
 
 # Use the same two unit-cost DGP/loss combinations as the method comparison.
@@ -47,9 +47,7 @@ def select_at_gamma(Lc, Sc, St, alpha, gamma, uniform_hete, uniform_homo):
                                  Lbar_t=1, return_evals=True)
     selections = {"score_dtm": selected}
     for method, uniform in (("score_hete", uniform_hete), ("score_homo", uniform_homo)):
-        with np.errstate(divide="ignore"):
-            boosted = np.divide(evalues, uniform, out=np.zeros_like(evalues), where=evalues > 0)
-        selections[method] = eBH(boosted, alpha)
+        selections[method] = boosted_selection(evalues, uniform, alpha)
     return selections
 
 
@@ -119,51 +117,32 @@ def parse_args(argv=None):
     parser.add_argument("--output", type=Path,
                         default=Path(__file__).resolve().parent / "results_wsr_gamma")
     args = parser.parse_args(argv)
-    if not 0 < args.alpha < 1:
-        parser.error("alpha must lie strictly between 0 and 1.")
+    require_unit_interval(parser, "alpha", [args.alpha])
     if any(not np.isfinite(r) or not 0 <= r <= 1.5 for r in args.gamma_ratios):
         parser.error("gamma-ratios must be finite and lie in [0,1.5].")
-    if any(getattr(args, key) <= 0 for key in ("nrep", "ntrain", "trees")):
-        parser.error("nrep, ntrain, and trees must be positive.")
-    if args.seed_start < 0 or args.dim < 4:
-        parser.error("seed-start must be nonnegative and dim must be at least 4.")
-    if not np.isfinite(args.sigma) or args.sigma < 0:
-        parser.error("sigma must be finite and nonnegative.")
-    for key in ("settings", "sample_sizes", "gamma_ratios"):
-        if len(set(getattr(args, key))) != len(getattr(args, key)):
-            parser.error(f"{key.replace('_', '-')} must not contain duplicates.")
-    if args.clip is not None and (not np.isfinite(args.clip) or args.clip <= 0):
-        parser.error("clip must be finite and positive.")
-    for setting in args.settings:
-        source = SETTINGS[setting]
-        if source in (3, 4) and args.clip is None and (source - 2, args.sigma) not in CLIP_LOOKUP:
-            parser.error("Specify --clip for squared-error settings at this sigma.")
+    require_positive(parser, args, ("nrep", "ntrain", "trees"))
+    require_unique(parser, args, ("settings", "sample_sizes", "gamma_ratios"))
+    check_design(parser, args, [SETTINGS[setting] for setting in args.settings])
     return args
 
 
 def main(argv=None):
     args = parse_args(argv)
-    args.output.mkdir(parents=True, exist_ok=True)
     options = {key: getattr(args, key) for key in ("ntrain", "sigma", "dim", "trees", "clip")}
     nmax, mmax = max(n for n, _ in args.sample_sizes), max(m for _, m in args.sample_sizes)
     for setting in args.settings:
-        rows = []
-        for seed in tqdm(range(args.seed_start, args.seed_start + args.nrep),
-                         desc=f"Gamma setting {setting}"):
-            rows.extend(run_replication(setting, seed, args.alpha, args.gamma_ratios,
-                                         args.sample_sizes, **options))
-        frame = pd.DataFrame(rows)
+        rows = run_tasks(run_replication,
+                         [dict(options, setting=setting, seed=seed, alpha=args.alpha,
+                               gamma_ratios=args.gamma_ratios, sample_sizes=args.sample_sizes)
+                          for seed in seed_range(args)], desc=f"Gamma setting {setting}")
         source = SETTINGS[setting]
-        case, dgp = (source - 1) // 2 + 1, (source - 1) % 2 + 1
-        metadata = dict(options, source_setting=source, case=case, dgp=dgp,
+        case, dgp = source_design(source)
+        metadata = dict(options, clip=clip_value(source, args.sigma, args.clip),
+                        source_setting=source, case=case, dgp=dgp,
                         pool_ncalib=nmax, pool_ntest=mmax, tau=10.0,
                         target="WSR", cost_mode="unit", score="loss", reward="constant_one")
-        metadata["clip"] = (args.clip if args.clip is not None else CLIP_LOOKUP[(dgp, args.sigma)]) if case == 2 else np.nan
-        for key, value in metadata.items():
-            frame[key] = value
-        for (n, m), group in frame.groupby(["ncalib", "ntest"], sort=False):
-            stem = f"gamma_setting_{setting}_n{n}_m{m}_seeds_{args.seed_start}_{args.seed_start + args.nrep - 1}"
-            group.to_csv(args.output / f"{stem}.csv", index=False)
+        for (n, m), group in raw_frame(rows, metadata).groupby(["ncalib", "ntest"], sort=False):
+            save_csv(group, args.output / f"gamma_setting_{setting}_n{n}_m{m}_{seed_label(args)}.csv")
     print(f"Saved raw gamma-sweep replications to {args.output.resolve()}")
 
 

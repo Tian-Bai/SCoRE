@@ -63,31 +63,32 @@ selected = SCoRE_SDR(
 
 The revised construction controls weighted selection risk:
 the expected total selected loss divided by total selected cost, with zero
-loss for an empty selection. Supply positive costs with `ccalib` and `ctest`;
-omitting them recovers unit-cost SDR. Costs are distinct from the covariate
-shift weights `wcalib` and `wtest` in `SCoRE_SDR_w`.
+loss for an empty selection. Use `SCoRE_WSR` and supply positive costs as the
+third element of the calibration and test tuples; omitting them recovers
+unit-cost SDR (`SCoRE_SDR`). Costs are distinct from the covariate shift
+weights `wcalib` and `wtest` in `SCoRE_WSR_w` and `SCoRE_SDR_w`.
 
 For example, when a false selection wastes its development cost:
 
 ```python
+from SCoRE import SCoRE_WSR
+
 ccalib = np.array([1.0, 2.0, 0.5, 3.0])
 ctest = np.array([1.5, 2.0, 0.75])
 
-selected, evalues = SCoRE_SDR(
-    (ccalib * lcalib, scalib),
-    stest,
+selected, evalues = SCoRE_WSR(
+    (ccalib * lcalib, scalib, ccalib),  # losses, scores, costs
+    (None, stest, ctest),  # test losses are unknown and never used
     alpha=0.2,
     gamma=0.2,
-    ccalib=ccalib,
-    ctest=ctest,
     finite_t=ctest,  # positive attainable loss is exactly ctest[j]
     return_evals=True,
 )
 ```
 
 Losses are supplied explicitly: passing costs does not multiply losses.
-For count normalization of the same cost-scaled losses, omit both cost
-arguments while keeping `finite_t=ctest`.
+For count normalization of the same cost-scaled losses, drop the costs from
+both tuples while keeping `finite_t=ctest`.
 
 - `Lbar_t`: a scalar or one bound per test unit, for positive attainable losses
   in `(0, Lbar_t[j]]`. A zero bound denotes a surely zero loss.
@@ -103,7 +104,7 @@ arguments while keeping `finite_t=ctest`.
 The same loss-support options are available for MDR procedures. Positive
 `alpha` and `gamma` may exceed one for general loss/cost scales; `gamma=0`
 remains accepted for compatibility. Existing positional calls and legacy
-`Dtest=(ignored, stest)` inputs remain supported.
+`D_test=(ignored, stest)` inputs remain supported.
 
 The revision takes the infimum over **positive** attainable losses, so exact
 zero-loss feasibility boundaries can differ from the earlier implementation.
@@ -113,7 +114,7 @@ zero and one. Returned e-values include randomized boosting when requested.
 For direct access, `score_evalues` computes unboosted e-values using `cc`,
 `ct`, `rho_c`, and `rho_t` for costs and shift weights. `cost_ebh(E, c, alpha)`
 applies the cost-aware selection rule; equivalently use
-`eBH(E, alpha, costs=c)`. `eval_SDR(L, R, selected, costs=c)` returns realized
+`eBH(E, alpha, costs=c)`. `eval_WSR(L, R, selected, costs=c)` returns realized
 loss per selected cost as its first output (its binary-power output remains
 meaningful only for binary losses).
 
@@ -125,14 +126,16 @@ Recommended package entry points:
 
 - `SCoRE_MDR`
 - `SCoRE_SDR`
+- `SCoRE_WSR` (cost-normalized; `SCoRE_SDR` is the unit-cost case)
 
 Additional utilities:
 
 - `CS`
-- `SCoRE_MDR_bf`, `SCoRE_MDR_w`, `SCoRE_SDR_w`
+- `SCoRE_MDR_bf`, `SCoRE_MDR_w`, `SCoRE_SDR_w`, `SCoRE_WSR_w`
+- `SCoRE_MSR`, `SCoRE_MSR_bf`, `SCoRE_MSR_w` (current names of the `MDR` functions)
 - `BH`, `eBH`
 - `score_evalues`, `cost_ebh`
-- `eval_MDR`, `eval_SDR`
+- `eval_MSR` (alias `eval_MDR`), `eval_SDR`, `eval_WSR`
 - `loss_Jin2023`, `loss_1`, `loss_2`
 - `gen_data_Jin2023`, `gen_data_1`, `gen_data_2`
 - `Lpredictor`
@@ -140,10 +143,17 @@ Additional utilities:
 ## Repository Layout
 
 - `SCoRE/`: installable Python package
-- `tests/`: package tests
+- `simulation/`: simulation experiments, one script per experiment
+  (see `simulation/README.md`)
+  - `wsr.py`, `msr.py`, `wsr_reward.py`, `wsr_gamma.py`, `wsr_temperature.py`,
+    `wsr_concentration.py`, `wsr_shift.py`, each with a matching `plot_*.R`
+  - `data.py`, `cli.py`: shared data generation and command-line options
 - `applications/`: real-data applications
   - `applications/drug/`: efficient, cost-aware drug discovery
-  - `applications/icu/`: clinical prediction error management
-  - `applications/llm/`: flexible LLM abstention
-- `simulation/`: simulation experiments
-- `simulation_w/`: simulation experiments with covariate shifts
+    (`wsr.py`; `wsr_w.py` under covariate shift)
+  - `applications/llm/`: flexible LLM abstention (`wsr.py`)
+- `common/`: boosting, score, run-loop, and CSV helpers used by the experiments
+- `plotting/`: shared R code for the figures
+
+Scripts named `mdr*.py` and `sdr*.py` belong to the earlier MDR/SDR version of
+the experiments.

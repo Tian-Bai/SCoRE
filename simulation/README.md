@@ -1,6 +1,16 @@
 # Revision simulations
 
-The MSR experiment reuses the data generators and loss predictors in `wsr.py`.
+Each experiment is one script with a matching `plot_*.R`. Shared code:
+
+- `data.py`: the six settings, cost functions, and fitted predictions
+- `cli.py`: options, checks, and main loop of `wsr.py`, `msr.py`, `wsr_reward.py`
+- `../common/`: boosting, score formulas, seed loop, and CSV output
+- `../plotting/simulation.R`: checks, summaries, and styling of the figures
+
+Random-seed keys stay in the individual scripts and differ between them;
+changing them changes the results.
+
+The MSR experiment uses the same data and loss predictors as `wsr.py`.
 Both use six panels: excess loss, squared error, and sigmoid loss with unit
 costs, followed by sigmoid loss with independent, positively correlated, and
 negatively correlated costs. Training, calibration, and test data use separate
@@ -212,4 +222,3 @@ LaTeX style and shaded plus/minus two Monte Carlo standard errors, with no
 summary CSVs. Store runs with different configurations in different output
 directories. The original fixed-delta results are archived in
 `results_wsr_concentration/population_pac_delta005/`.
-Tests: `py -3.9 -m unittest discover -s tests -p test_simulation_wsr_concentration.py -v`.

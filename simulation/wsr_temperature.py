@@ -15,21 +15,23 @@ Only raw replication CSVs are saved; the plotter writes PDF and LaTeX.
 """
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
-from contextlib import nullcontext
 from pathlib import Path
 import sys
 
 import numpy as np
-import pandas as pd
-from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from simulation.wsr import COST_DESIGNS, METHODS, compare_methods, make_data
+from common.runner import (
+    raw_frame, require_positive, require_unique, require_unit_interval, run_tasks,
+    save_csv, seed_label, seed_range,
+)
+from simulation.cli import check_design
+from simulation.data import SETTINGS as BASE_SETTINGS, cost_metadata, make_data
+from simulation.wsr import binarization_level, compare_methods
 
 
 # Match the panel IDs in the main WSR comparison.
-SETTINGS = {3: (6, "unit"), 4: (6, "unrelated")}
+SETTINGS = {setting: BASE_SETTINGS[setting] for setting in (3, 4)}
 TEMPERATURES = (1., 2., 5., 10., 30.)
 CALIB_SIZES = (100, 300, 1000)
 
@@ -52,8 +54,7 @@ def run_replication(setting, seed, alpha=.2, temperatures=TEMPERATURES,
             selections = compare_methods(Lc[:n], Sc[:n], St, alpha, seed, source_setting, **costs)
             for method, selected in selections.items():
                 wsr = float(Lt[selected].sum()/ct[selected].sum()) if len(selected) else 0.
-                u = alpha/2 if method == "binarized_half" else alpha/4 if method == "binarized_quarter" else np.nan
-                level = alpha if np.isnan(u) else (alpha-u)/(1-u)
+                u, level = binarization_level(method, alpha)
                 rows.append(dict(setting=setting, seed=seed, tau=float(tau),
                                  ncalib=n, ntest=ntest, alpha=alpha,
                                  gamma=alpha if method.startswith("score_") else level if costs else np.nan,
@@ -61,11 +62,6 @@ def run_replication(setting, seed, alpha=.2, temperatures=TEMPERATURES,
                                  n_selected=len(selected), fraction_selected=len(selected)/ntest,
                                  nonempty=int(len(selected)>0), violation=int(wsr>alpha)))
     return rows
-
-
-def _run_task(task):
-    setting, seed, alpha, temperatures, calib_sizes, ntest, options = task
-    return run_replication(setting, seed, alpha, temperatures, calib_sizes, ntest, **options)
 
 
 def parse_args(argv=None):
@@ -87,49 +83,35 @@ def parse_args(argv=None):
     parser.add_argument("--output", type=Path,
                         default=Path(__file__).resolve().parent/"results_wsr_temperature")
     args = parser.parse_args(argv)
-    if not 0 < args.alpha < 1:
-        parser.error("alpha must lie strictly between 0 and 1.")
+    require_unit_interval(parser, "alpha", [args.alpha])
     if any(not np.isfinite(t) or t <= 0 for t in args.temperatures):
         parser.error("temperatures must be finite and positive.")
-    if any(getattr(args, key) <= 0 for key in ("ntest", "ntrain", "trees", "nrep", "jobs")) or any(n<=0 for n in args.calib_sizes):
-        parser.error("Sample sizes, trees, nrep, and jobs must be positive.")
-    if args.seed_start < 0 or args.dim < 4:
-        parser.error("seed-start must be nonnegative and dim at least 4.")
-    if 4 in args.settings and args.dim < 10:
-        parser.error("Independent costs require dim at least 10.")
-    if not np.isfinite(args.sigma) or args.sigma < 0:
-        parser.error("sigma must be finite and nonnegative.")
-    for key in ("settings", "temperatures", "calib_sizes"):
-        if len(set(getattr(args, key))) != len(getattr(args, key)):
-            parser.error(f"{key.replace('_', '-')} must not contain duplicates.")
+    if any(n <= 0 for n in args.calib_sizes):
+        parser.error("calib-sizes must be positive.")
+    require_positive(parser, args, ("ntest", "ntrain", "trees", "nrep", "jobs"))
+    require_unique(parser, args, ("settings", "temperatures", "calib_sizes"))
+    check_design(parser, args, [SETTINGS[setting][0] for setting in args.settings])
     return args
 
 
 def main(argv=None):
     args = parse_args(argv)
-    args.output.mkdir(parents=True, exist_ok=True)
     options = {key: getattr(args, key) for key in ("ntrain", "trees", "sigma", "dim")}
-    context = ProcessPoolExecutor(max_workers=args.jobs) if args.jobs>1 else nullcontext(None)
-    with context as executor:
-        for setting in args.settings:
-            source_setting, cost_mode = SETTINGS[setting]
-            tasks = [(setting, seed, args.alpha, args.temperatures, args.calib_sizes,
-                      args.ntest, options) for seed in range(args.seed_start, args.seed_start+args.nrep)]
-            results = executor.map(_run_task, tasks) if executor else map(_run_task, tasks)
-            rows = []
-            for result in tqdm(results, total=args.nrep, desc=f"Temperature setting {setting}"):
-                rows.extend(result)
-            frame = pd.DataFrame(rows)
-            metadata = dict(options, source_setting=source_setting, case=3, dgp=2,
-                            pool_ncalib=max(args.calib_sizes), target="WSR", cost_mode=cost_mode,
-                            cost_design=COST_DESIGNS[cost_mode], cost_features=False, score="loss",
-                            loss_support="interval", training="refit_per_temperature",
-                            pairing="same_xy_nested_calibration_v1")
-            for key, value in metadata.items():
-                frame[key] = value
-            for n, group in frame.groupby("ncalib", sort=False):
-                stem = f"temperature_setting_{setting}_n{n}_m{args.ntest}_seeds_{args.seed_start}_{args.seed_start+args.nrep-1}"
-                group.to_csv(args.output/f"{stem}.csv", index=False)
+    for setting in args.settings:
+        source_setting, cost_mode = SETTINGS[setting]
+        rows = run_tasks(run_replication,
+                         [dict(options, setting=setting, seed=seed, alpha=args.alpha,
+                               temperatures=args.temperatures, calib_sizes=args.calib_sizes,
+                               ntest=args.ntest) for seed in seed_range(args)],
+                         desc=f"Temperature setting {setting}", jobs=args.jobs)
+        metadata = dict(options, source_setting=source_setting, case=3, dgp=2,
+                        pool_ncalib=max(args.calib_sizes), target="WSR", **cost_metadata(cost_mode),
+                        cost_features=False, score="loss",
+                        loss_support="interval", training="refit_per_temperature",
+                        pairing="same_xy_nested_calibration_v1")
+        for n, group in raw_frame(rows, metadata).groupby("ncalib", sort=False):
+            save_csv(group, args.output
+                     / f"temperature_setting_{setting}_n{n}_m{args.ntest}_{seed_label(args)}.csv")
     print(f"Saved raw temperature-sweep replications to {args.output.resolve()}")
 
 

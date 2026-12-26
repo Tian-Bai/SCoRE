@@ -14,17 +14,15 @@ ordinary conformal testing at (alpha-u)/(1-u), without BH.
 Only raw replication CSVs are saved. Plot with simulation/plot_msr.R.
 """
 
-import argparse
 from pathlib import Path
 import sys
 
 import numpy as np
-import pandas as pd
-from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from SCoRE import SCoRE_MSR
-from simulation.wsr import SETTINGS, COST_DESIGNS, CLIP_LOOKUP, make_data
+from simulation.cli import parse_comparison_args, run_comparison
+from simulation.data import SETTINGS, cost_metadata, make_data
 
 
 METHODS = ("score_dtm", "binarized_half", "binarized_quarter")
@@ -67,68 +65,15 @@ def run_replication(setting, seed, alphas, **data_options):
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--settings", nargs="+", type=int, choices=range(1, 7), default=list(range(1, 7)))
-    parser.add_argument("--nrep", type=int, default=100)
-    parser.add_argument("--seed-start", type=int, default=0)
-    parser.add_argument("--ntrain", type=int, default=1000)
-    parser.add_argument("--ncalib", type=int, default=1000)
-    parser.add_argument("--ntest", type=int, default=100)
-    parser.add_argument("--sigma", type=float, default=0.1)
-    parser.add_argument("--dim", type=int, default=20)
-    parser.add_argument("--tau", type=float, default=10.0)
-    parser.add_argument("--trees", type=int, default=100)
-    parser.add_argument("--clip", type=float, default=None)
-    parser.add_argument("--cost-features", action="store_true",
-                        help="Include known c(X) alongside X in the loss predictor")
-    parser.add_argument("--alphas", nargs="+", type=float, default=[i / 20 for i in range(1, 11)])
-    parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parent / "results_msr")
-    args = parser.parse_args(argv)
-    if any(getattr(args, key) <= 0 for key in ("nrep", "ntrain", "ncalib", "ntest", "trees")):
-        parser.error("Sample sizes, nrep, and trees must be positive.")
-    if args.seed_start < 0 or args.dim < 4:
-        parser.error("seed-start must be nonnegative and dim must be at least 4.")
-    if 4 in args.settings and args.dim < 10:
-        parser.error("The unrelated-cost setting requires dim >= 10 (uses X_9 and X_10).")
-    if not np.isfinite(args.sigma) or args.sigma < 0 or not np.isfinite(args.tau) or args.tau <= 0:
-        parser.error("sigma must be finite and nonnegative; tau must be finite and positive.")
-    if any(not 0 < alpha < 1 for alpha in args.alphas):
-        parser.error("alphas must lie strictly between 0 and 1.")
-    if len(set(args.settings)) != len(args.settings) or len(set(args.alphas)) != len(args.alphas):
-        parser.error("settings and alphas must not contain duplicates.")
-    if args.clip is not None and (not np.isfinite(args.clip) or args.clip <= 0):
-        parser.error("clip must be finite and positive.")
-    for setting in args.settings:
-        source, _ = SETTINGS[setting]
-        if source in (3, 4) and args.clip is None and (source - 2, args.sigma) not in CLIP_LOOKUP:
-            parser.error("Specify --clip for squared-error settings at this sigma.")
-    return args
+    return parse_comparison_args(argv, __doc__, "results_msr",
+                                 "Include known c(X) alongside X in the loss predictor")
 
 
 def main(argv=None):
-    args = parse_args(argv)
-    args.output.mkdir(parents=True, exist_ok=True)
-    options = {key: getattr(args, key) for key in
-               ("ntrain", "ncalib", "ntest", "sigma", "dim", "tau", "trees", "clip", "cost_features")}
-    for setting in args.settings:
-        source_setting, cost_mode = SETTINGS[setting]
-        case, dgp = (source_setting - 1) // 2 + 1, (source_setting - 1) % 2 + 1
-        rows = []
-        for seed in tqdm(range(args.seed_start, args.seed_start + args.nrep), desc=f"Setting {setting}"):
-            rows.extend(run_replication(setting, seed, args.alphas, **options))
-        frame = pd.DataFrame(rows)
-        metadata = dict(options, setting=setting, source_setting=source_setting, case=case, dgp=dgp,
-                        target="MSR", risk_denominator="ntest",
-                        binarization="absolute_loss_residual", cost_mode=cost_mode,
-                        cost_design=COST_DESIGNS[cost_mode], score="loss")
-        metadata["clip"] = (args.clip if args.clip is not None else CLIP_LOOKUP[(dgp, args.sigma)]) if case == 2 else np.nan
-        for key, value in metadata.items():
-            frame[key] = value
-        # Save each completed setting, so an interrupted later setting does
-        # not discard earlier results. Seed ranges support separate run chunks.
-        stem = f"setting_{setting}_seeds_{args.seed_start}_{args.seed_start + args.nrep - 1}"
-        frame.to_csv(args.output / f"{stem}.csv", index=False)
-    print(f"Saved raw replications to {args.output.resolve()}")
+    run_comparison(parse_args(argv), run_replication,
+                   lambda mode: dict(target="MSR", risk_denominator="ntest",
+                                     binarization="absolute_loss_residual",
+                                     **cost_metadata(mode), score="loss"))
 
 
 if __name__ == "__main__":

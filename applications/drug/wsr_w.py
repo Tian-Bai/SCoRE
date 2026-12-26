@@ -20,19 +20,19 @@ SA costs, four scores, homogeneous boosting, gamma=alpha, rewards and plots
 are shared with wsr.py. Raw replication CSVs only; no summary CSV output.
 """
 
-import hashlib
 import sys
 
 import numpy as np
 import pandas as pd
 from scipy.special import expit
 from sklearn.ensemble import RandomForestClassifier
-from tqdm import tqdm
 
 if __package__:
     from . import wsr
 else:
     import wsr
+# Importing wsr also puts the repository root on sys.path.
+from common.runner import file_sha256, raw_frame, run_tasks, save_csv, seed_label, seed_range
 
 
 PROBABILITY_CLIP = 1e-3
@@ -136,12 +136,11 @@ def main(argv=None):
     else:
         print("Fitting density-ratio weights on training molecules...", flush=True)
         fitted_weights = estimate_weights(frame, args.weight_seed, args.weight_trees)
-    rows = []
-    for seed in tqdm(range(args.seed_start, args.seed_start + args.nrep), desc=f"Shifted drug WSR: {args.data}"):
-        rows.extend(run_replication(data, true_weights, fitted_weights, seed,
-                                     args.count_alphas, args.cost_alphas, args.scores, args.methods,
-                                     args.baselines))
-    results = pd.DataFrame(rows)
+    rows = run_tasks(run_replication,
+                     [dict(data=data, true_weights=true_weights, fitted_weights=fitted_weights, seed=seed,
+                           count_alphas=args.count_alphas, cost_alphas=args.cost_alphas,
+                           scores=args.scores, methods=args.methods, baselines=args.baselines)
+                      for seed in seed_range(args)], desc=f"Shifted drug WSR: {args.data}")
     metadata = dict(dataset=args.data, model=args.model, reward=args.reward, activity_offset=offset,
                     reward_floor=wsr.REWARD_FLOOR, shift="sigmoid_abs_mw_minus_400_over_400",
                     sampling="independent_empirical_with_replacement", weights=args.weights,
@@ -149,13 +148,10 @@ def main(argv=None):
                     probability_clip=PROBABILITY_CLIP, loss="SA_times_false_lead",
                     cost_definition="observed_SA", support="finite_SA", prediction_seed=args.prediction_seed,
                     sa_bound=wsr.SA_BOUND,
-                    predictions_sha256=hashlib.sha256(args.predictions.read_bytes()).hexdigest())
-    for name, value in metadata.items():
-        results[name] = value
-    args.output.mkdir(parents=True, exist_ok=True)
-    path = args.output / f"drug_wdr_w_seeds_{args.seed_start}_{args.seed_start + args.nrep - 1}.csv"
-    results.to_csv(path, index=False)
-    print(f"Saved {len(results)} raw replication rows to {path.resolve()}")
+                    predictions_sha256=file_sha256(args.predictions))
+    path = args.output / f"drug_wdr_w_{seed_label(args)}.csv"
+    save_csv(raw_frame(rows, metadata), path)
+    print(f"Saved {len(rows)} raw replication rows to {path.resolve()}")
 
 
 if __name__ == "__main__":
